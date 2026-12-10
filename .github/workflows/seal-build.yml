@@ -1,0 +1,117 @@
+name: seal-build
+
+# Sealed build of com.azure:azure-security-keyvault-keys. Upstream builds and
+# tests this module only on Azure Pipelines (sdk/keyvault/ci.yml ->
+# archetype-sdk-client.yml with eng/pipelines/templates/stages/platform-matrix.json);
+# the repo's own GitHub workflows are issue/PR bots. This workflow mirrors that
+# platform matrix: ubuntu/windows/macos x Java 8/21, plus ubuntu Java 11 and 17.
+# Tests run in PLAYBACK mode against the recordings restored by the
+# azure-core-test test proxy (assets.json). The HTTP client is netty, as pinned
+# by sdk/keyvault/platform-matrix.json: the keys recordings (assets tag
+# java/keyvault/azure-security-keyvault-keys_72fb58ae91) were captured with
+# netty, and okhttp's auto-added Accept-Encoding/Connection request headers do
+# not match them in playback.
+# The release jar is built on the ubuntu / Java 17 leg (reference MANIFEST:
+# Build-Jdk-Spec 17).
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: ${{ matrix.os }} / Java ${{ matrix.java }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        java: ["8", "21"]
+        include:
+          - os: ubuntu-latest
+            java: "11"
+          - os: ubuntu-latest
+            java: "17"
+    defaults:
+      run:
+        shell: bash
+    env:
+      MAVEN_VERSION: 3.9.6
+      MODULE_DIR: sdk/keyvault/azure-security-keyvault-keys
+      AZURE_TEST_MODE: PLAYBACK
+      AZURE_TEST_HTTP_CLIENTS: netty
+      GATE_FLAGS: >-
+        -Dcheckstyle.skip=true -Dspotbugs.skip=true -Drevapi.skip=true
+        -Djacoco.skip=true -Dcodesnippet.skip=true -Dspotless.skip=true
+        -Denforcer.skip=true -Dmaven.javadoc.skip=true -Dgpg.skip=true
+        -DcreateSourcesJar=false -Dmaven.source.skip=true
+    steps:
+      # The monorepo has generated paths longer than Windows' 260-char limit;
+      # without this the checkout aborts with "Filename too long".
+      - name: Enable git long paths (Windows)
+        if: runner.os == 'Windows'
+        run: git config --system core.longpaths true
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: ${{ matrix.java }}
+          cache: maven
+          cache-dependency-path: sdk/keyvault/azure-security-keyvault-keys/pom.xml
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/maven.tar.gz" \
+            "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz"
+          # extract from inside RUNNER_TEMP: GNU tar on Windows reads "D:" as a remote host
+          (cd "$RUNNER_TEMP" && tar -xzf maven.tar.gz)
+          echo "$RUNNER_TEMP/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Versions
+        run: |
+          java -version
+          mvn -v
+
+      - name: Build and test
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            TEST_ARGS="-Dtest=${{ inputs.test-filter }} -Dsurefire.failIfNoSpecifiedTests=false"
+          else
+            TEST_ARGS=""
+          fi
+          # azure-core-test's TestProxyManager only launches the test proxy itself when
+          # neither TF_BUILD nor CI is set; upstream's Azure Pipelines start it in a separate
+          # step instead. GitHub sets CI=true, so unset it to let the tests start the proxy.
+          unset CI
+          mvn -B -ntp -f "$MODULE_DIR/pom.xml" clean package $GATE_FLAGS \
+            -DparallelizeTests=same_thread $TEST_ARGS \
+            -Daether.connector.http.retryHandler.count=10 \
+            -Daether.connector.http.retryHandler.interval=10000 \
+            -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+
+      - name: Per-class results and skipped tests
+        if: always()
+        run: |
+          echo "Evidence for the releaseKey skips (KeyClientTestBase):"
+          grep -n 'runManagedHsmTest =\|runReleaseKeyTest =\|TODO (vcolin7)' \
+            "$MODULE_DIR/src/test/java/com/azure/security/keyvault/keys/KeyClientTestBase.java"
+          PY=$(command -v python3 || command -v python)
+          "$PY" .github/seal-test-report.py "$MODULE_DIR/target/surefire-reports"
+
+      - name: Upload jar
+        if: matrix.os == 'ubuntu-latest' && matrix.java == '17'
+        uses: actions/upload-artifact@v4
+        with:
+          name: azure-security-keyvault-keys-jar
+          path: sdk/keyvault/azure-security-keyvault-keys/target/azure-security-keyvault-keys-4.8.2.jar
+          if-no-files-found: error

@@ -581,7 +581,8 @@ public class KeyAsyncClientTest extends KeyClientTestBase {
     @MethodSource("getTestParameters")
     public void releaseKey(HttpClient httpClient, KeyServiceVersion serviceVersion) {
         // TODO: Remove assumption once Key Vault allows for creating exportable keys.
-        Assumptions.assumeTrue(runManagedHsmTest && runReleaseKeyTest);
+        Assumptions.assumeTrue(runManagedHsmTest && runReleaseKeyTest,
+            "releaseKey is disabled upstream: KeyClientTestBase hardcodes runReleaseKeyTest = false (upstream TODO: re-enable after the Key Vault service fixes the release-policy version issue), so this environment-gated Managed-HSM test is skipped in every test mode, PLAYBACK and upstream CI included");
 
         createKeyAsyncClient(httpClient, serviceVersion);
 
